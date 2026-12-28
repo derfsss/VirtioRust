@@ -1098,7 +1098,7 @@ unsafe fn complete(hw: &mut Controller, actives: &mut [Active], slot: usize) {
 /// Reply a finished request.
 unsafe fn reply(ctl: &Ctl, mut a: Active) {
     drop(a.map.take()); // EndDMA before the caller sees its buffer again
-    let (error, actual) = if a.aborted && a.error == 0 && a.next < a.plan.len() {
+    let (error, actual) = if a.aborted && a.error == 0 && (a.next < a.plan.len() || !a.redo.is_empty()) {
         (IOERR_ABORTED, 0)
     } else if a.error != 0 {
         (a.error, 0)
@@ -1461,7 +1461,7 @@ struct DevUnit {
     blocks: u64,
     block_size: u32,
     opens: AtomicU32,
-    /// TD_ADDCHANGEINT / TD_REMOVE requests, held (never replied) until
+    /// TD_ADDCHANGEINT requests, held (never replied) until
     /// TD_REMCHANGEINT or AbortIO. Under CHANGE_LOCK.
     held: UnsafeCell<Vec<IoReq>>,
     change_count: AtomicU32,
@@ -1778,10 +1778,27 @@ pub extern "C" fn rust_scsi_expunge() -> i32 {
     1
 }
 
+/// sizeof(struct IOStdReq).
+const IOSTDREQ_SIZE: u16 = 48;
+
+/// io_Data of a request (struct IOStdReq, offset 40).
+unsafe fn io_data(io: IoReq) -> u32 {
+    core::ptr::read_unaligned((io.as_ptr() as *const u8).add(40) as *const u32)
+}
+
 #[no_mangle]
 pub extern "C" fn rust_dev_open(ior: *mut IORequest, unit: u32, _flags: u32) -> i8 {
     // SAFETY: the caller's request.
     let Some(io) = (unsafe { IoReq::from_raw(ior) }) else { return IOERR_OPENFAIL };
+    // Every command reads and writes the IOStdReq fields (io_Actual at 32 to
+    // io_Offset at 44). 0 is let through: hand-built requests often leave
+    // mn_Length unset.
+    // SAFETY: every IORequest starts with a Message (mn_Length at 18).
+    let len = unsafe { core::ptr::read_unaligned((ior as *const u8).add(18) as *const u16) };
+    if len != 0 && len < IOSTDREQ_SIZE {
+        io.set_error(IOERR_BADLENGTH);
+        return IOERR_BADLENGTH;
+    }
     let Some(u) = units().get(unit as usize) else {
         io.set_error(IOERR_OPENFAIL);
         return IOERR_OPENFAIL;
@@ -1828,7 +1845,16 @@ pub extern "C" fn rust_dev_close(ior: *mut IORequest) {
         cnt.write_unaligned(cnt.read_unaligned().wrapping_sub(1));
         let c = &CTLS[u.controller];
         with_open_lock(|| {
-            u.opens.fetch_sub(1, Ordering::AcqRel);
+            if u.opens.fetch_sub(1, Ordering::AcqRel) == 1 {
+                // Nobody has the unit open any more: whoever sent a
+                // TD_ADDCHANGEINT and closed without TD_REMCHANGEINT gets
+                // it back, so no request stays in the list after its
+                // owner may have freed it.
+                let left = with_change_lock(|| core::mem::take(&mut *u.held.get()));
+                for h in left {
+                    checked_reply(h, IOERR_ABORTED, 0, "h@close");
+                }
+            }
             // The drop-in (Kickstart) build keeps its tasks (see the top).
             if c.opens.fetch_sub(1, Ordering::AcqRel) == 1 && !cfg!(feature = "dropin") && !cfg!(feature = "keep-tasks") {
                 if let Err(e) = stop_controller(u.controller) {
@@ -1863,22 +1889,29 @@ pub extern "C" fn rust_dev_begin_io(ior: *mut IORequest) {
         #[cfg(feature = "dropin")]
         let fault = false;
         match cmd {
-            TD_ADDCHANGEINT | TD_REMOVE => {
-                // Held, never replied, until TD_REMCHANGEINT or AbortIO.
+            // trackdisk.device notes the handler and completes: a DoIO of
+            // TD_REMOVE must come back. No medium is ever removed here.
+            TD_REMOVE => io.finish(0, 0),
+            TD_ADDCHANGEINT => {
+                // Held, never replied, until TD_REMCHANGEINT, AbortIO or
+                // the unit's last close.
                 io.mark_pending();
                 with_change_lock(|| (*u.held.get()).push(io));
             }
             TD_REMCHANGEINT => {
-                // The same request that was added (the usual way): it comes
-                // back as this command's reply. Another one: the first held
-                // request is handed back too (the C driver's behaviour).
+                // The same request that was added (the documented way): it
+                // comes back as this command's reply. Another request with
+                // the same io_Data (the handler) stands for it and the held
+                // one is handed back too. Anything else removes nothing:
+                // it must not take another opener's request away.
+                let data = io_data(io);
                 let other = with_change_lock(|| {
                     let held = &mut *u.held.get();
                     if let Some(i) = held.iter().position(|&h| h == io) {
                         held.remove(i);
                         None
-                    } else if !held.is_empty() {
-                        Some(held.remove(0))
+                    } else if let Some(i) = held.iter().position(|&h| data != 0 && io_data(h) == data) {
+                        Some(held.remove(i))
                     } else {
                         None
                     }
