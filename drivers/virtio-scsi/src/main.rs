@@ -296,6 +296,10 @@ struct Controller {
     recoveries_in_row: u32,
     /// Gave up after MAX_RECOVERIES: every request fails.
     dead: bool,
+    /// The task has an interrupt server: the request queue may interrupt.
+    /// Without one nobody reads the ISR register and the line would stay
+    /// up, for every device that shares it.
+    irq_on: bool,
 }
 
 impl Controller {
@@ -418,7 +422,7 @@ impl Controller {
         self._ctrlq = c;
         self._eventq = ev;
         self.reqq = r;
-        self.reqq.ring().set_interrupts(true);
+        self.reqq.ring().set_interrupts(self.irq_on);
         virtio::driver_ok(&mut self.t).map_err(e)?;
         self.using = [None; NSLOTS];
         Ok(())
@@ -542,7 +546,7 @@ unsafe fn setup(n: usize, dev: *mut PCIDevice) -> Result<Controller, String> {
     );
     Ok(Controller {
         dev, t, modern, cfg, _ctrlq: ctrlq, _eventq: eventq, reqq,
-        _slots_map: map, slots, slots_phys, using: [None; NSLOTS], recoveries_in_row: 0, dead: false,
+        _slots_map: map, slots, slots_phys, using: [None; NSLOTS], recoveries_in_row: 0, dead: false, irq_on: false,
     })
 }
 
@@ -805,8 +809,12 @@ unsafe extern "C" fn scsi_reset(_ctx: *mut c_void, _sysbase: *mut c_void, _data:
 unsafe fn start_controller(ci: usize) -> Result<(), String> {
     let c = &CTLS[ci];
     if c.running.load(Ordering::Acquire) != 0 {
-        return Ok(());
+        // A task from an earlier start that never became ready is no task
+        // to send requests to.
+        return if c.worker.is_ready() { Ok(()) } else { Err("the controller task of an earlier start is not ready".into()) };
     }
+    // Before the task exists: a failure here leaves nothing behind.
+    let mut timer = AmigaTimer::open(TimerUnit::MicroHz).map_err(|e| alloc::format!("timer.device: {}", e))?;
     if !c.pipe.init() {
         return Err("mutex allocation failed".into());
     }
@@ -821,10 +829,11 @@ unsafe fn start_controller(ci: usize) -> Result<(), String> {
         c.pipe.destroy();
         return Err("CreateTask failed".into());
     }
-    let mut timer = AmigaTimer::open(TimerUnit::MicroHz).map_err(|e| alloc::format!("timer.device: {}", e))?;
     let mut waited = 0;
     while !c.worker.is_ready() {
         if c.running.load(Ordering::Acquire) == 0 {
+            // It is done with the pipe (clearing `running` is its last act).
+            c.pipe.destroy();
             return Err("the controller task ended at once".into());
         }
         if waited >= STOP_BOUND_MS {
@@ -913,6 +922,8 @@ enum Kind {
     Rw { write: bool, lba: u64 },
     /// HD_SCSICMD: the caller's SCSICmd and command.
     Scsi { sc: *mut u8, cdb: Vec<u8>, read: bool, len: usize },
+    /// CMD_UPDATE: SYNCHRONIZE CACHE(10) for the whole unit, no data.
+    Flush,
 }
 
 /// A request the task works on.
@@ -989,6 +1000,12 @@ unsafe fn prepare(hw: &mut Controller, ctl: &Ctl, io: IoReq) -> Result<Active, (
         let plan = alloc::vec![PlannedCmd { offset: 0, len, segs }];
         return Ok(new(Kind::Scsi { sc, cdb, read, len }, map, plan));
     }
+    if cmd == CMD_UPDATE || cmd == ETD_UPDATE {
+        // QEMU's disks have a write cache by default (cache=writeback):
+        // what a filesystem has written is on the host's disk only after
+        // this command.
+        return Ok(new(Kind::Flush, None, alloc::vec![PlannedCmd { offset: 0, len: 0, segs: Vec::new() }]));
+    }
     // A read or write.
     let write = WRITES.contains(&cmd);
     let offset = if WIDE.contains(&cmd) { ((io.actual() as u64) << 32) | io.offset() as u64 } else { io.offset() as u64 };
@@ -1041,6 +1058,11 @@ unsafe fn send_next(hw: &mut Controller, ctl: &Ctl, actives: &mut [Active], ri: 
             (cdb, if *write { Dir::Out } else { Dir::In })
         }
         Kind::Scsi { cdb, read, .. } => (cdb.clone(), if *read { Dir::In } else { Dir::Out }),
+        Kind::Flush => {
+            let mut cdb = alloc::vec![0u8; 10];
+            cdb[0] = 0x35; // SYNCHRONIZE CACHE(10): block 0, count 0 = all
+            (cdb, Dir::In)
+        }
     };
     let segs = pc.segs.clone();
     let (target, lun) = (a.unit.target, a.unit.lun);
@@ -1092,6 +1114,20 @@ unsafe fn complete(hw: &mut Controller, actives: &mut [Active], slot: usize) {
             let resp = core::ptr::read_unaligned(hw.slot_ptr(slot, SLOT_RESP) as *const vs::RespCmd);
             a.scsi_outcome = Some((o, resp.sense));
         }
+        Kind::Flush => {
+            // ILLEGAL REQUEST: the target has no such command, and so no
+            // cache to flush.
+            let unsupported = o.response == vs::S_OK && o.status == 2 && o.sense.0 == 5;
+            if !o.good() && !unsupported {
+                if a.error == 0 {
+                    a.error = o.io_error();
+                }
+                serial_println!(
+                    "{} unit {}: SYNCHRONIZE CACHE failed: response {} status {} sense {:x}/{:x}/{:x}",
+                    NAME, a.unit.index, vs::response_name(o.response), o.status, o.sense.0, o.sense.1, o.sense.2
+                );
+            }
+        }
     }
 }
 
@@ -1105,6 +1141,7 @@ unsafe fn reply(ctl: &Ctl, mut a: Active) {
     } else {
         match &a.kind {
             Kind::Rw { .. } => (0, a.io.length()),
+            Kind::Flush => (0, 0),
             Kind::Scsi { sc, len, cdb, .. } => scsi_reply(*sc, *len, cdb.len(), a.scsi_outcome),
         }
     };
@@ -1122,7 +1159,17 @@ unsafe fn checked_reply(io: IoReq, error: i8, actual: u32, site: &str) {
     let base = io.as_ptr() as *const u8;
     let ln_type = *base.add(8);
     let reply_port = core::ptr::read_unaligned(base.add(14) as *const u32);
-    if ln_type != NT_MESSAGE || reply_port == 0 {
+    if ln_type == NT_MESSAGE && reply_port == 0 {
+        // No port to reply to (the sender polls io_Error or the node
+        // type): the result is stored and the message marked free, which
+        // is what ReplyMsg does for such a message. Leaving it pending
+        // would keep CheckIO and Expunge waiting for good.
+        *(base.add(31) as *mut i8) = error;
+        core::ptr::write_unaligned(base.add(32) as *mut u32, actual);
+        *(base.add(8) as *mut u8) = NT_FREEMSG;
+        return;
+    }
+    if ln_type != NT_MESSAGE {
         GUARD_TRIPS.fetch_add(1, Ordering::Relaxed);
         serial_println!(
             "{}: NOT replying request {:p} ({}): node type {} (want {}), reply port 0x{:08x}, command 0x{:04x}",
@@ -1132,6 +1179,9 @@ unsafe fn checked_reply(io: IoReq, error: i8, actual: u32, site: &str) {
     }
     io.reply(error, actual);
 }
+
+/// exec/nodes.h.
+const NT_FREEMSG: u8 = 6;
 
 /// How often checked_reply refused.
 static GUARD_TRIPS: AtomicU32 = AtomicU32::new(0);
@@ -1191,7 +1241,11 @@ unsafe fn recover(hw: &mut Controller, ctl: &Ctl, ci: usize, actives: &mut Vec<A
     let mut keep = Vec::new();
     for mut a in actives.drain(..) {
         a.out = 0;
-        if ok && a.retries < MAX_RETRIES && !a.aborted {
+        // An HD_SCSICMD that was sent may have been carried out: sending it
+        // again is not harmless (a write, a tape command), and the caller
+        // can tell better. It fails; one that was not sent yet starts.
+        let resend = !matches!(a.kind, Kind::Scsi { .. }) || a.next == 0;
+        if ok && resend && a.retries < MAX_RETRIES && !a.aborted {
             a.retries += 1;
             a.next = 0;
             a.error = 0;
@@ -1260,7 +1314,8 @@ extern "C" fn controller_task(ci: u32) {
                 None
             }
         };
-        hw.reqq.ring().set_interrupts(server.is_some());
+        hw.irq_on = server.is_some();
+        hw.reqq.ring().set_interrupts(hw.irq_on);
         serial_println!(
             "{} controller {}: task ready: interrupt chain {} (PCI line {}), {}",
             NAME, ci, chain, pci!(hw.dev, ReadConfigByte, PCI_INTERRUPT_LINE),
@@ -1393,6 +1448,7 @@ extern "C" fn controller_task(ci: u32) {
         // Interrupts off and the line dropped BEFORE the server goes; the
         // device stays set up (and idle) for the next start.
         c.worker.withdraw();
+        hw.irq_on = false;
         hw.reqq.ring().set_interrupts(false);
         let _ = hw.t.read_isr();
         drop(server); // RemIntServer
@@ -1660,9 +1716,12 @@ unsafe fn capacity(c: &mut Controller, target: u8, lun: u16) -> (u64, u32) {
 /// The quick commands, answered in BeginIO: Some((io_Error, io_Actual)).
 unsafe fn quick(u: &DevUnit, io: IoReq) -> Option<(i8, u32)> {
     Some(match io.command() {
-        // No write cache to flush: QEMU writes through (the C driver sends
-        // no SYNCHRONIZE CACHE either).
-        CMD_UPDATE | ETD_UPDATE | CMD_FLUSH => (0, 0),
+        // CMD_UPDATE and ETD_UPDATE go to the task (SYNCHRONIZE CACHE),
+        // unless there is no medium. CMD_FLUSH would abort the queued
+        // requests of every opener; no filesystem sends it and nothing is
+        // aborted here.
+        CMD_UPDATE | ETD_UPDATE if u.blocks == 0 => (0, 0),
+        CMD_FLUSH => (0, 0),
         CMD_CLEAR | ETD_CLEAR | TD_SEEK | ETD_SEEK | TD_SEEK64 | NSCMD_TD_SEEK64 | NSCMD_ETD_SEEK64 | TD_EJECT => (0, 0),
         // "The motor was on."
         CMD_START | CMD_STOP | TD_MOTOR | ETD_MOTOR => (0, 1),
@@ -1921,7 +1980,7 @@ pub extern "C" fn rust_dev_begin_io(ior: *mut IORequest) {
                 }
                 io.finish(0, 0);
             }
-            _ if READS.contains(&cmd) || WRITES.contains(&cmd) || cmd == HD_SCSICMD || fault => {
+            _ if READS.contains(&cmd) || WRITES.contains(&cmd) || cmd == HD_SCSICMD || cmd == CMD_UPDATE || cmd == ETD_UPDATE || fault => {
                 // Not quick: the controller task replies. push() marks it pending.
                 let c = &CTLS[u.controller];
                 if !c.worker.is_ready() {
