@@ -684,6 +684,8 @@ struct Ctl {
     /// Opens of all units on this controller (under OPEN_LOCK).
     opens: AtomicU32,
     running: AtomicU32,
+    /// This controller's task is in RUNNING_TASKS (under OPEN_LOCK).
+    counted: AtomicU32,
     stop_ack_task: AtomicPtr<Task>,
     stop_ack_mask: AtomicU32,
     /// A stopped task that exec had not yet removed: Expunge must wait for
@@ -719,6 +721,7 @@ impl Ctl {
         irq_mask: AtomicU32::new(0),
         opens: AtomicU32::new(0),
         running: AtomicU32::new(0),
+        counted: AtomicU32::new(0),
         stop_ack_task: AtomicPtr::new(null_mut()),
         stop_ack_mask: AtomicU32::new(0),
         lingering: AtomicU32::new(0),
@@ -805,13 +808,31 @@ unsafe extern "C" fn scsi_reset(_ctx: *mut c_void, _sysbase: *mut c_void, _data:
     0
 }
 
+/// Count a controller's ready task, once; the first one adds the reset
+/// callback. Under OPEN_LOCK.
+unsafe fn count_started(c: &Ctl) {
+    if c.counted.swap(1, Ordering::AcqRel) != 0 {
+        return;
+    }
+    if RUNNING_TASKS.fetch_add(1, Ordering::AcqRel) == 0 {
+        match ResetCallback::add(127, DEVNAME_C, scsi_reset, null_mut()) {
+            Ok(cb) => *RESET_CB.0.get() = Some(cb),
+            Err(e) => serial_println!("{}: AddResetCallback failed: {}; controllers are not reset on reboot", NAME, e),
+        }
+    }
+}
+
 /// Start controller `ci`'s task, and wait until it takes requests.
 unsafe fn start_controller(ci: usize) -> Result<(), String> {
     let c = &CTLS[ci];
     if c.running.load(Ordering::Acquire) != 0 {
         // A task from an earlier start that never became ready is no task
-        // to send requests to.
-        return if c.worker.is_ready() { Ok(()) } else { Err("the controller task of an earlier start is not ready".into()) };
+        // to send requests to; one that became ready late is counted now.
+        if !c.worker.is_ready() {
+            return Err("the controller task of an earlier start is not ready".into());
+        }
+        count_started(c);
+        return Ok(());
     }
     // Before the task exists: a failure here leaves nothing behind.
     let mut timer = AmigaTimer::open(TimerUnit::MicroHz).map_err(|e| alloc::format!("timer.device: {}", e))?;
@@ -842,12 +863,7 @@ unsafe fn start_controller(ci: usize) -> Result<(), String> {
         let _ = timer.delay(TimerVal::from_millis(GONE_POLL_MS));
         waited += GONE_POLL_MS;
     }
-    if RUNNING_TASKS.fetch_add(1, Ordering::AcqRel) == 0 {
-        match ResetCallback::add(127, DEVNAME_C, scsi_reset, null_mut()) {
-            Ok(cb) => *RESET_CB.0.get() = Some(cb),
-            Err(e) => serial_println!("{}: AddResetCallback failed: {}; controllers are not reset on reboot", NAME, e),
-        }
-    }
+    count_started(c);
     Ok(())
 }
 
@@ -890,7 +906,7 @@ unsafe fn stop_controller(ci: usize) -> Result<(), String> {
     c.pipe.destroy();
     // A fresh Worker for the next start (its stop flag stays set otherwise).
     core::ptr::write(&c.worker as *const Worker as *mut Worker, Worker::new());
-    if RUNNING_TASKS.fetch_sub(1, Ordering::AcqRel) == 1 {
+    if c.counted.swap(0, Ordering::AcqRel) != 0 && RUNNING_TASKS.fetch_sub(1, Ordering::AcqRel) == 1 {
         drop((*RESET_CB.0.get()).take()); // RemResetCallback
     }
     // Gone from exec's lists? Until it is, Expunge refuses.
@@ -1240,6 +1256,12 @@ unsafe fn recover(hw: &mut Controller, ctl: &Ctl, ci: usize, actives: &mut Vec<A
     // Start the interrupted requests over, or fail them.
     let mut keep = Vec::new();
     for mut a in actives.drain(..) {
+        if a.finished() {
+            // Every command of it had come back before the reset: its
+            // result stands.
+            reply(ctl, a);
+            continue;
+        }
         a.out = 0;
         // An HD_SCSICMD that was sent may have been carried out: sending it
         // again is not harmless (a write, a tape command), and the caller
