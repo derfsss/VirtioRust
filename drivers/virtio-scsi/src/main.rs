@@ -964,6 +964,15 @@ struct Active {
 }
 
 impl Active {
+    /// CMD_UPDATE, or a caller's own SYNCHRONIZE CACHE (10 or 16).
+    fn is_flush(&self) -> bool {
+        match &self.kind {
+            Kind::Flush => true,
+            Kind::Scsi { cdb, .. } => matches!(cdb.first(), Some(0x35) | Some(0x91)),
+            Kind::Rw { .. } => false,
+        }
+    }
+
     fn finished(&self) -> bool {
         self.out == 0 && ((self.next == self.plan.len() && self.redo.is_empty()) || self.error != 0 || self.aborted)
     }
@@ -1433,6 +1442,18 @@ extern "C" fn controller_task(ci: u32) {
             // Send commands while there are free slots, oldest request first.
             if !hw.dead {
                 'send: for ri in 0..actives.len() {
+                    // A cache flush covers only commands that are complete:
+                    // it waits for every earlier request of its unit (the
+                    // list is in order of arrival; a request that starts
+                    // over after a recovery keeps its place). An aborted or
+                    // failed one is finished once its commands are back, so
+                    // the wait ends. Later requests go on.
+                    if actives[ri].is_flush() {
+                        let unit = actives[ri].unit.index;
+                        if actives[..ri].iter().any(|b| b.unit.index == unit && !b.finished()) {
+                            continue;
+                        }
+                    }
                     while !actives[ri].aborted && actives[ri].error == 0 && (!actives[ri].redo.is_empty() || actives[ri].next < actives[ri].plan.len()) {
                         let Some(slot) = hw.free_slot() else { break 'send };
                         send_next(hw, c, &mut actives, ri, slot);
