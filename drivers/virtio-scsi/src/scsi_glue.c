@@ -144,8 +144,10 @@ static struct MyDevice *devInit(struct MyDevice *devBase, BPTR segList,
 
 static APTR devExpunge(struct Interface *self);
 
-static void devOpen(struct Interface *self, struct IORequest *ior,
-                    uint32 unit, uint32 flags)
+/* Returns io_Error: exec ignores it, but diskcache.library calls this
+ * entry itself and takes anything but 0 as a failure. */
+static int32 devOpen(struct Interface *self, struct IORequest *ior,
+                     uint32 unit, uint32 flags)
 {
     struct MyDevice *devBase = (struct MyDevice *)self->Data.LibBase;
 
@@ -163,6 +165,7 @@ static void devOpen(struct Interface *self, struct IORequest *ior,
         ior->io_Device = NULL;
         ior->io_Unit   = NULL;
     }
+    return err;
 }
 
 static APTR devClose(struct Interface *self, struct IORequest *ior)
@@ -234,19 +237,9 @@ static uint32 devInterfaces[] = {
     0
 };
 
-/* The 68k jump table, offsets -6 .. -36 in order (MakeFunctions; -1 ends
- * it). Without it BeginIO and AbortIO are absent from the 68k side and a
- * 68k handler's jsr -30(a6) lands in unmapped memory (the C driver's
- * finding, device.c:36-52). */
-static APTR devVectors68K[] = {
-    (APTR)devOpen,     /* -6  */
-    (APTR)devClose,    /* -12 */
-    (APTR)devExpunge,  /* -18 */
-    (APTR)NULL,        /* -24 reserved */
-    (APTR)devBeginIO,  /* -30 */
-    (APTR)devAbortIO,  /* -36 */
-    (APTR)-1,
-};
+/* The 68k jump table (devVectors68K): EmuTrap entries, never the native
+ * functions. */
+#include "../../dev68k.h"
 
 static struct TagItem devCreateTags[] = {
     { CLT_DataSize,      (uint32)sizeof(struct MyDevice) },

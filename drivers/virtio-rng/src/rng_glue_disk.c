@@ -110,8 +110,10 @@ static struct MyDevice *devInit(struct MyDevice *devBase, BPTR segList,
 
 static APTR devExpunge(struct Interface *self);
 
-static void devOpen(struct Interface *self, struct IORequest *ior,
-                    uint32 unit, uint32 flags)
+/* Returns io_Error: exec ignores it, but diskcache.library calls this
+ * entry itself and takes anything but 0 as a failure. */
+static int32 devOpen(struct Interface *self, struct IORequest *ior,
+                     uint32 unit, uint32 flags)
 {
     struct MyDevice *devBase = (struct MyDevice *)self->Data.LibBase;
 
@@ -129,6 +131,7 @@ static void devOpen(struct Interface *self, struct IORequest *ior,
         ior->io_Device = NULL;
         ior->io_Unit   = NULL;
     }
+    return err;
 }
 
 static APTR devClose(struct Interface *self, struct IORequest *ior)
@@ -200,10 +203,15 @@ static uint32 devInterfaces[] = {
     0
 };
 
+/* The 68k jump table (devVectors68K): EmuTrap entries, never the native
+ * functions. */
+#include "../../dev68k.h"
+
 static struct TagItem devCreateTags[] = {
     { CLT_DataSize,   (uint32)sizeof(struct MyDevice) },
     { CLT_Interfaces, (uint32)devInterfaces },
     { CLT_InitFunc,   (uint32)devInit },
+    { CLT_Vector68K,  (uint32)devVectors68K },
     { TAG_DONE,       0 }
 };
 
