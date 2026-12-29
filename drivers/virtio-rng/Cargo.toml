@@ -25,6 +25,9 @@ force-legacy = []
 # their first open and stop at their last close, and the device can be
 # expunged. Without it: a kickstart module whose units run from boot.
 disk = []
+# Test only: the unit task installs no interrupt server and polls, as when
+# AddIntServer fails.
+test-no-irq = []
 
 [dependencies]
 amigaos4 = { path = "../../amigaos4", default-features = false, features = ["pci", "timer", "virtio", "device"] }

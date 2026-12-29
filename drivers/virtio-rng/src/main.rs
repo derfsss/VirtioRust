@@ -104,6 +104,10 @@ struct Rng {
     slots: Vec<Slot>,
     /// The unit this card is.
     u: &'static Unit,
+    /// An interrupt server is installed, so the queue's interrupts may be
+    /// on. Without one nobody reads the ISR and the line would stay
+    /// asserted.
+    irq_on: bool,
 }
 
 /// The most cards served, one unit each, in the order found: transitional
@@ -729,7 +733,7 @@ unsafe fn setup(u: &'static Unit, dev: *mut PCIDevice) -> Result<Rng, String> {
         slots.push(Slot { buf, map: None, piece: Piece { off: 0, len: 0, phys: None }, busy: false });
     }
 
-    Ok(Rng { dev, t, vq, slots, u })
+    Ok(Rng { dev, t, vq, slots, u, irq_on: false })
 }
 
 /// The cache line the caller's buffer edges are rounded to (once per boot).
@@ -1229,7 +1233,7 @@ impl Rng {
         }
         let size = self.vq.layout().size;
         self.vq = Virtqueue::new(size, self.t.ring_endian()).map_err(e)?;
-        self.vq.ring().set_interrupts(true);
+        self.vq.ring().set_interrupts(self.irq_on);
         virtio::init_device(&mut self.t, 0).map_err(e)?;
         self.t.setup_queue(0, &self.vq).map_err(e)?;
         virtio::driver_ok(&mut self.t).map_err(e)?;
@@ -1368,7 +1372,7 @@ extern "C" fn unit_task(n: u32) {
         let mut server: Option<IntServer> = None;
         let irq_mask = if irq_sig >= 0 { 1u32 << irq_sig } else { 0 };
         let chain = pci!(rng.dev, MapInterrupt);
-        if irq_mask != 0 && chain != 0 {
+        if irq_mask != 0 && chain != 0 && !cfg!(feature = "test-no-irq") {
             u.irq_mask.store(irq_mask, Ordering::Relaxed);
             u.irq_task.store(me, Ordering::Release);
             match IntServer::add(chain, 0, TASK_NAMES[n as usize], rng_irq, u as *const Unit as *mut c_void) {
@@ -1379,6 +1383,7 @@ extern "C" fn unit_task(n: u32) {
                 Err(e) => serial_println!("{} unit {}: AddIntServer({}) failed: {}", NAME, n, chain, e),
             }
         }
+        rng.irq_on = server.is_some();
         if server.is_some() {
             // Interrupts on: clear VRING_AVAIL_F_NO_INTERRUPT.
             rng.vq.ring().set_interrupts(true);

@@ -32,6 +32,9 @@ test-no-tx-irq = []
 # idle meter reads 100% busy), and another TCP/IP stack tested nearly stops
 # under it (0.1 MB/s, cause not found). Roadshow runs normally.
 test-rx-poll = []
+# Test only: the unit task installs no interrupt server and is driven by
+# its 10 ms timer, as when AddIntServer fails.
+test-no-irq = []
 
 [dependencies]
 amigaos4 = { path = "../../amigaos4", default-features = false, features = ["pci", "timer", "virtio", "device", "sana2"] }

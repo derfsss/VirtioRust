@@ -487,6 +487,10 @@ struct Net {
     held: Option<(u32, u32, u64)>,
     /// HOLD_MS in timebase ticks.
     hold_limit: u64,
+    /// An interrupt server is installed, so the rings' interrupts may be
+    /// on. Without one nobody reads the ISR and the line would stay
+    /// asserted.
+    irq_on: bool,
 }
 
 /// Find every virtio-net card, locked for this driver, in unit order.
@@ -674,6 +678,7 @@ impl Net {
             sent_mac: None,
             held: None,
             hold_limit: timebase_hz() * HOLD_MS / 1000,
+            irq_on: false,
         };
         for i in 0..net.rx_n {
             net.post_rx(i)?;
@@ -819,7 +824,7 @@ impl Net {
             if let Some(tx) = tx.as_mut() {
                 self.t.setup_queue(vn::TX_QUEUE, &tx.txq).map_err(e)?;
                 tx.notifier = Some(self.t.notifier(vn::TX_QUEUE).ok_or("the transmit queue has no notify address")?);
-                tx.txq.ring().set_interrupts(!cfg!(feature = "test-no-tx-irq"));
+                tx.txq.ring().set_interrupts(self.irq_on && !cfg!(feature = "test-no-tx-irq"));
             }
             if let Some(q) = self.ctrlq.as_ref() {
                 let size = q.layout().size;
@@ -828,7 +833,7 @@ impl Net {
                 self.t.setup_queue(vn::CTRL_QUEUE, &nq).map_err(e)?;
                 self.ctrlq = Some(nq);
             }
-            self.rxq.ring().set_interrupts(true);
+            self.rxq.ring().set_interrupts(self.irq_on);
             virtio::driver_ok(&mut self.t).map_err(e)?;
             for i in 0..self.rx_n {
                 self.post_rx(i)?;
@@ -1649,7 +1654,7 @@ extern "C" fn unit_task(n: u32) {
         let chain = pci!(net.dev, MapInterrupt);
         u.irq_mask.store(irq_mask, Ordering::Relaxed);
         u.irq_task.store(me, Ordering::Release);
-        let server = if chain != 0 {
+        let server = if chain != 0 && !cfg!(feature = "test-no-irq") {
             match IntServer::add(chain, 0, TASK_NAMES[n as usize], net_irq, u as *const Unit as *mut c_void) {
                 Ok(s) => Some(s),
                 Err(e) => {
@@ -1663,10 +1668,12 @@ extern "C" fn unit_task(n: u32) {
         // Without a server, the timer drives the unit (polling every 10 ms).
         let polled = server.is_none();
         let spin = cfg!(feature = "test-rx-poll");
-        net.rxq.ring().set_interrupts(!spin);
+        let irq_on = !spin && !polled;
+        net.irq_on = irq_on;
+        net.rxq.ring().set_interrupts(irq_on);
         u.tx.with(|tx| {
             if let Some(tx) = tx.as_mut() {
-                tx.txq.ring().set_interrupts(!cfg!(feature = "test-no-tx-irq") && !spin);
+                tx.txq.ring().set_interrupts(!cfg!(feature = "test-no-tx-irq") && irq_on);
             }
         });
         if spin {
@@ -2031,6 +2038,8 @@ fn req_len(ior: *mut IORequest) -> u16 {
     unsafe { core::ptr::read_unaligned((ior as *const u8).add(18) as *const u16) }
 }
 const S2REQ_SIZE: u16 = 88;
+/// sizeof(struct IOStdReq).
+const IOSTDREQ_SIZE: u16 = 48;
 
 #[no_mangle]
 pub extern "C" fn rust_net_init() -> i32 {
@@ -2095,7 +2104,13 @@ pub extern "C" fn rust_dev_open(ior: *mut IORequest, unit_number: u32, flags: u3
     // SAFETY: the caller's request; start/stop under OPEN_LOCK.
     unsafe {
         with_open_lock(|| {
-            let full = req_len(ior) >= S2REQ_SIZE;
+            // Every command reads and writes the IOStdReq fields. 0 is
+            // let through: hand-built requests often leave mn_Length unset.
+            let len = req_len(ior);
+            if len != 0 && len < IOSTDREQ_SIZE {
+                return IOERR_BADLENGTH;
+            }
+            let full = len >= S2REQ_SIZE;
             if u.opens.load(Ordering::Acquire) == 0 && u.running.load(Ordering::Acquire) == 0 {
                 if u.stuck.load(Ordering::Acquire) != 0 {
                     return IOERR_OPENFAIL;
