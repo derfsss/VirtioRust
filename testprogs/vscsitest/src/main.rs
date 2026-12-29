@@ -620,6 +620,128 @@ fn pipeline_tests(t: &mut Tally, port: &AmigaMsgPort, name: &[u8], first: u32, u
     }
 }
 
+/// `vscsitest FAULTS <device> <unit>`: the failures VSCSI_CMD_TESTFAULT can
+/// provoke (the development build, or a drop-in built with feature
+/// `fault`). Reads only. The start failures need a driver that stops its
+/// controller task at the last close, and nobody else having the
+/// controller open.
+fn faults(name: &[u8], unit: u32) -> Tally {
+    const OPENFAIL: i8 = -1;
+    let mut t = Tally { passed: 0, total: 0 };
+    let Ok(port) = AmigaMsgPort::new() else {
+        t.check(false, "setup", String::from("CreateMsgPort failed"));
+        return t;
+    };
+    let mut timer = AmigaTimer::open(TimerUnit::MicroHz).ok();
+    let arm_n = |r: &Req, mode: u64, times: u32| r.do_io(VSCSI_CMD_TESTFAULT, core::ptr::null_mut(), times, mode).0;
+    let arm = |r: &Req, mode: u64| arm_n(r, mode, 1);
+    const N: usize = 65536;
+    let mut reference = vec![0u8; N];
+    {
+        let Ok(r) = Req::open(&port, name, unit) else {
+            t.check(false, "setup", String::from("open failed"));
+            return t;
+        };
+        let (e, n) = r.do_io(CMD_READ, reference.as_mut_ptr(), N as u32, 0);
+        t.check(e == 0 && n == N as u32, "reference read of 64 KiB", alloc::format!("error {} actual {}", e, n));
+        if arm(&r, 99) == IOERR_NOCMD {
+            t.check(false, "fault command", "this driver has no VSCSI_CMD_TESTFAULT".into());
+            return t;
+        }
+    }
+    // A read that must give the reference again.
+    let same = |r: &Req| -> (bool, String) {
+        let mut b = vec![0u8; N];
+        let (e, n) = r.do_io(CMD_READ, b.as_mut_ptr(), N as u32, 0);
+        (e == 0 && n == N as u32 && b == reference, alloc::format!("read error {} actual {} equal {}", e, n, b == reference))
+    };
+    // Reset now; reset with an HD_SCSICMD out.
+    let resets = |t: &mut Tally, r: &Req, tag: &str| {
+        let e = arm(r, 0);
+        let (ok, text) = same(r);
+        t.check(e == 0 && ok, &alloc::format!("{}reset behind the driver's back, then a read", tag), text);
+        let e = arm(r, 1);
+        let mut blk = vec![0u8; 512];
+        let (se, st, n, _, _) = r.scsi(&[0x28, 0, 0, 0, 0, 0, 0, 0, 1, 0], &mut blk, true);
+        t.check(e == 0 && se != 0, &alloc::format!("{}HD_SCSICMD out at a reset fails, is not sent again", tag),
+            alloc::format!("io_Error {} status {} actual {}", se, st, n));
+        let (ok, text) = same(r);
+        t.check(ok, &alloc::format!("{}a read after that", tag), text);
+        let (se, st, n, _, _) = r.scsi(&[0x28, 0, 0, 0, 0, 0, 0, 0, 1, 0], &mut blk, true);
+        t.check(se == 0 && st == 0 && n == 512 && blk[..] == reference[..512], &alloc::format!("{}HD_SCSICMD READ(10) after that", tag),
+            alloc::format!("io_Error {} status {} actual {}", se, st, n));
+    };
+    if let Ok(r) = Req::open(&port, name, unit) {
+        resets(&mut t, &r, "");
+    }
+    // Start failures.
+    let mut kept = false;
+    for (mode, what) in [(2u64, "no timer.device"), (3, "CreateTask fails"), (4, "the task ends at once")] {
+        // Twice: exec's OpenDevice was seen to try a second time.
+        let armed = Req::open(&port, name, unit).map(|r| arm_n(&r, mode, 2));
+        let o1 = Req::open(&port, name, unit);
+        if let Ok(r) = &o1 {
+            arm(r, 99);
+            kept = true;
+            t.check(true, "start failures", "skipped: the controller task outlives the last close (drop-in, or the unit is open elsewhere)".into());
+            break;
+        }
+        let e1 = o1.err().unwrap_or(0);
+        let o2 = Req::open(&port, name, unit);
+        let (ok, text) = match &o2 { Ok(r) => same(r), Err(e) => (false, alloc::format!("second open failed: {}", e)) };
+        t.check(armed == Ok(0) && e1 == OPENFAIL && ok, &alloc::format!("start: {}: open fails, the next open works", what),
+            alloc::format!("first open {}; {}", e1, text));
+    }
+    if !kept {
+        // The task ready 30 s late: the open gives up (5 s by the
+        // driver's count), an open then is refused, one after the task is
+        // ready works.
+        let armed = Req::open(&port, name, unit).map(|r| arm(&r, 5));
+        let t0 = timer.as_mut().map(|tm| now_us(tm)).unwrap_or(0);
+        let e1 = Req::open(&port, name, unit).err().unwrap_or(0);
+        let t1 = timer.as_mut().map(|tm| now_us(tm)).unwrap_or(0);
+        let e2 = Req::open(&port, name, unit).err().unwrap_or(0);
+        let mut tries = 0;
+        let o3 = loop {
+            if let Some(tm) = timer.as_mut() {
+                let _ = tm.delay(TimerVal::from_millis(1000));
+            }
+            tries += 1;
+            let o = Req::open(&port, name, unit);
+            if o.is_ok() || tries >= 60 {
+                break o;
+            }
+        };
+        let t2 = timer.as_mut().map(|tm| now_us(tm)).unwrap_or(0);
+        let (ok3, text3) = match &o3 { Ok(r) => same(r), Err(e) => (false, alloc::format!("open failed: {}", e)) };
+        drop(o3);
+        let o4 = Req::open(&port, name, unit);
+        let (ok4, text4) = match &o4 { Ok(r) => same(r), Err(e) => (false, alloc::format!("open failed: {}", e)) };
+        drop(o4);
+        t.check(armed == Ok(0) && e1 == OPENFAIL && e2 == OPENFAIL && ok3 && ok4, "start: the task ready late: two opens fail, later ones work",
+            alloc::format!("opens {} (after {} ms) {}; open worked {} ms after the start: {}; after a close: {}", e1, t1.saturating_sub(t0) / 1000, e2, t2.saturating_sub(t0) / 1000, text3, text4));
+
+        // No interrupt server: completions by the tick, recovery without one.
+        let armed = Req::open(&port, name, unit).map(|r| arm(&r, 6));
+        match Req::open(&port, name, unit) {
+            Ok(r) => {
+                let (ok, text) = same(&r);
+                t.check(armed == Ok(0) && ok, "no interrupt server: a read", text);
+                resets(&mut t, &r, "no interrupt server: ");
+            }
+            Err(e) => { t.check(false, "no interrupt server: open", alloc::format!("error {}", e)); }
+        }
+        match Req::open(&port, name, unit) {
+            Ok(r) => {
+                let (ok, text) = same(&r);
+                t.check(ok, "a new task with its interrupt server again: a read", text);
+            }
+            Err(e) => { t.check(false, "a new task with its interrupt server again", alloc::format!("open error {}", e)); }
+        }
+    }
+    t
+}
+
 fn run(name: &[u8], first: u32, units: u32, total: u32) -> Tally {
     let mut t = Tally { passed: 0, total: 0 };
     let port = match AmigaMsgPort::new() {
@@ -668,6 +790,18 @@ pub extern "C" fn rust_main(args: *const u8, arglen: i32) -> i32 {
         let mut name: Vec<u8> = dev.to_vec();
         name.push(0);
         return torture::torture(&name, secs, &units, kids, kidpri);
+    }
+    if first_word.map(|w| w.eq_ignore_ascii_case(b"FAULTS")).unwrap_or(false) {
+        let _ = words.next();
+        let (Some(dev), Some(u)) = (words.next(), words.next().and_then(|w| core::str::from_utf8(w).ok()).and_then(|s| s.parse::<u32>().ok())) else {
+            say!("usage: vscsitest FAULTS <device> <unit>   (reads only; a driver with VSCSI_CMD_TESTFAULT)");
+            return 20;
+        };
+        let mut name: Vec<u8> = dev.to_vec();
+        name.push(0);
+        let t = faults(&name, u);
+        say!("vscsitest FAULTS: {}/{} tests passed", t.passed, t.total);
+        return if t.passed == t.total { 0 } else { 20 };
     }
     let (Some(dev), Some(n)) = (words.next(), words.next()) else {
         say!("usage: vscsitest <device> <units>   (WRITES TO EVERY UNIT)");

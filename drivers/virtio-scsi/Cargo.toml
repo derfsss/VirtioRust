@@ -30,6 +30,8 @@ keep-tasks = []
 # Test only, never released: read every finished read a second time and
 # compare; the counts go to blocks 0-15 of unit 0 (a spare disk!).
 verify = []
+# Test only, never released: VSCSI_CMD_TESTFAULT in the drop-in too.
+fault = []
 # Test only: skip the modern interface and use the legacy one.
 force-legacy = []
 

@@ -14,8 +14,8 @@ AmigaOne, SFS ran 2.3 to 23 times as fast as with the C driver (most on
 random 4 KB reads and writes).
 
 virtio exists only in QEMU: this driver is not for real hardware.
-Tested on QEMU 11.0.50's AmigaOne machine (-M amigaone), as the driver
-of the system disk.
+Tested on QEMU's AmigaOne, Pegasos II and Sam460ex machines; on the
+AmigaOne and the Sam460ex as the driver of the system disk.
 
 
 1. Back up first
@@ -43,7 +43,7 @@ you boot (before the blank line that ends it):
 
     MODULE Kickstart/virtioscsi.device
 
-Reboot. Version virtioscsi.device FULL shows 1.2 when it is the Rust
+Reboot. Version virtioscsi.device FULL shows 1.3 when it is the Rust
 driver.
 
 

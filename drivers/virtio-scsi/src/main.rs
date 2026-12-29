@@ -161,10 +161,43 @@ const STOP_BOUND_MS: u32 = 5000;
 const STOP_DRAIN_MS: u64 = 2000;
 const GONE_POLL_MS: u32 = 5;
 const PCI_INTERRUPT_LINE: u32 = 0x3c;
-/// Development build only: reset the controller behind the driver's back
-/// (a private command, far from the trackdisk range).
-#[cfg(not(feature = "dropin"))]
+/// Development build only (and the drop-in with feature `fault`, never
+/// released): provoke a failure (a private command, far from the
+/// trackdisk range). io_Offset says which:
+/// 0  reset the controller behind the driver's back, now;
+/// 1  the same just before the next HD_SCSICMD command goes out, which is
+///    then lost: sent, and never answered;
+/// 2  the next start of a controller task fails as without timer.device;
+/// 3  ... as when CreateTask fails;
+/// 4  ... the task ends at once;
+/// 5  ... the task becomes ready 30 s late;
+/// 6  the next controller task gets no interrupt server;
+/// anything else takes back what was asked for.
+#[cfg(any(not(feature = "dropin"), feature = "fault"))]
 const VSCSI_CMD_TESTFAULT: u16 = 0x7ff0;
+#[cfg(any(not(feature = "dropin"), feature = "fault"))]
+static FAULT_ARMED: AtomicU32 = AtomicU32::new(0);
+/// How many more times the failure asked for happens (io_Length, 0 as 1).
+/// exec's OpenDevice was seen to open a device a second time when the
+/// first open failed, so a start failure has to happen twice to be seen.
+#[cfg(any(not(feature = "dropin"), feature = "fault"))]
+static FAULT_LEFT: AtomicU32 = AtomicU32::new(0);
+/// True when failure `mode` was asked for and is not used up.
+#[cfg(any(not(feature = "dropin"), feature = "fault"))]
+fn fault_take(mode: u32) -> bool {
+    if FAULT_ARMED.load(Ordering::Acquire) != mode {
+        return false;
+    }
+    if FAULT_LEFT.fetch_sub(1, Ordering::AcqRel) <= 1 {
+        FAULT_ARMED.store(0, Ordering::Release);
+    }
+    true
+}
+#[cfg(not(any(not(feature = "dropin"), feature = "fault")))]
+#[inline(always)]
+fn fault_take(_mode: u32) -> bool {
+    false
+}
 
 static SUPPORTED_COMMANDS: [u16; 43] = [
     CMD_READ, CMD_WRITE, CMD_UPDATE, CMD_CLEAR, CMD_STOP, CMD_START, CMD_FLUSH,
@@ -835,6 +868,9 @@ unsafe fn start_controller(ci: usize) -> Result<(), String> {
         return Ok(());
     }
     // Before the task exists: a failure here leaves nothing behind.
+    if fault_take(2) {
+        return Err("timer.device: test fault".into());
+    }
     let mut timer = AmigaTimer::open(TimerUnit::MicroHz).map_err(|e| alloc::format!("timer.device: {}", e))?;
     if !c.pipe.init() {
         return Err("mutex allocation failed".into());
@@ -844,24 +880,29 @@ unsafe fn start_controller(ci: usize) -> Result<(), String> {
         TagItem { ti_Tag: sys::TAG_DONE, ti_Data: 0 },
     ];
     c.running.store(1, Ordering::Release);
-    let task = sys::exec_create_task(TASK_NAMES[ci].as_ptr() as _, TASK_PRI, controller_task as *const c_void, TASK_STACK, tags.as_ptr());
+    let task = if fault_take(3) {
+        null_mut()
+    } else {
+        sys::exec_create_task(TASK_NAMES[ci].as_ptr() as _, TASK_PRI, controller_task as *const c_void, TASK_STACK, tags.as_ptr())
+    };
     if task.is_null() {
         c.running.store(0, Ordering::Release);
         c.pipe.destroy();
         return Err("CreateTask failed".into());
     }
-    let mut waited = 0;
+    // By the clock: a delay of GONE_POLL_MS was seen to take three times
+    // as long, and the bound with it.
+    let (t0, bound) = (arch::timebase(), timebase_hz() * STOP_BOUND_MS as u64 / 1000);
     while !c.worker.is_ready() {
         if c.running.load(Ordering::Acquire) == 0 {
             // It is done with the pipe (clearing `running` is its last act).
             c.pipe.destroy();
             return Err("the controller task ended at once".into());
         }
-        if waited >= STOP_BOUND_MS {
+        if arch::timebase().wrapping_sub(t0) >= bound {
             return Err(alloc::format!("the controller task was not ready within {} ms", STOP_BOUND_MS));
         }
         let _ = timer.delay(TimerVal::from_millis(GONE_POLL_MS));
-        waited += GONE_POLL_MS;
     }
     count_started(c);
     Ok(())
@@ -910,15 +951,14 @@ unsafe fn stop_controller(ci: usize) -> Result<(), String> {
         drop((*RESET_CB.0.get()).take()); // RemResetCallback
     }
     // Gone from exec's lists? Until it is, Expunge refuses.
-    let mut waited = 0;
+    let (t0, bound) = (arch::timebase(), timebase_hz() * STOP_BOUND_MS as u64 / 1000);
     while !sys::exec_find_task(TASK_NAMES[ci].as_ptr() as _).is_null() {
-        if waited >= STOP_BOUND_MS {
+        if arch::timebase().wrapping_sub(t0) >= bound {
             c.lingering.store(1, Ordering::Release);
             serial_println!("{} controller {}: the stopped task was still in exec's lists after {} ms; expunge waits for it", NAME, ci, STOP_BOUND_MS);
             break;
         }
         let _ = timer.delay(TimerVal::from_millis(GONE_POLL_MS));
-        waited += GONE_POLL_MS;
     }
     let n = |a: &AtomicU32| a.load(Ordering::Relaxed);
     serial_println!(
@@ -1101,6 +1141,11 @@ unsafe fn send_next(hw: &mut Controller, ctl: &Ctl, actives: &mut [Active], ri: 
     }
     a.out += 1;
     hw.using[slot] = Some(SlotUse { req: ri, cmd: ci, sent: arch::timebase() });
+    if matches!(actives[ri].kind, Kind::Scsi { .. }) && fault_take(1) {
+        // Before the command goes out: QEMU can finish one that is out
+        // before the reset is written, and this one must be lost.
+        hw.t.set_status(0);
+    }
     hw.issue(slot, target, lun, &cdb, dir, &segs);
     ctl.commands.fetch_add(1, Ordering::Relaxed);
     let n = hw.in_flight() as u32;
@@ -1446,6 +1491,9 @@ extern "C" fn controller_task(ci: u32) {
             }
         };
         let Some(hw) = (*c.hw.get()).as_mut() else { return finish(c) };
+        if fault_take(4) {
+            return finish(c);
+        }
         let Ok(mut timer) = AmigaTimer::open(TimerUnit::MicroHz) else {
             serial_println!("{} controller {}: task: no timer.device", NAME, ci);
             return finish(c);
@@ -1474,7 +1522,12 @@ extern "C" fn controller_task(ci: u32) {
         c.irq_mask.store(irq_mask, Ordering::Relaxed);
         c.irq_task.store(me, Ordering::Release);
         let chain = pci!(hw.dev, MapInterrupt);
-        let server = match IntServer::add(chain, 0, TASK_NAMES[ci], scsi_irq, c as *const Ctl as *mut c_void) {
+        let added = if fault_take(6) {
+            Err(amigaos4::AmigaError::Device("test fault"))
+        } else {
+            IntServer::add(chain, 0, TASK_NAMES[ci], scsi_irq, c as *const Ctl as *mut c_void)
+        };
+        let server = match added {
             Ok(s) => Some(s),
             Err(e) => {
                 serial_println!("{} controller {}: AddIntServer({}) failed: {}; completions are found by the tick", NAME, ci, chain, e);
@@ -1488,6 +1541,9 @@ extern "C" fn controller_task(ci: u32) {
             NAME, ci, chain, pci!(hw.dev, ReadConfigByte, PCI_INTERRUPT_LINE),
             if server.is_some() { "server added" } else { "no server" }
         );
+        if fault_take(5) {
+            let _ = timer.delay(TimerVal::from_millis(30000));
+        }
         c.worker.publish(me, work_mask);
 
         let hz = timebase_hz();
@@ -1556,10 +1612,17 @@ extern "C" fn controller_task(ci: u32) {
                 // New requests.
                 while actives.len() < MAX_ACTIVE {
                     let Some(io) = c.pipe.take() else { break };
-                    #[cfg(not(feature = "dropin"))]
+                    #[cfg(any(not(feature = "dropin"), feature = "fault"))]
                     if io.command() == VSCSI_CMD_TESTFAULT {
-                        // Behind the driver's back: the next tick must notice.
-                        hw.t.set_status(0);
+                        match io.offset() {
+                            // Behind the driver's back: the next tick must notice.
+                            0 => hw.t.set_status(0),
+                            m @ 1..=6 => {
+                                FAULT_LEFT.store(io.length().max(1), Ordering::Release);
+                                FAULT_ARMED.store(m, Ordering::Release);
+                            }
+                            _ => FAULT_ARMED.store(0, Ordering::Release),
+                        }
                         c.pipe.finish(io);
                         checked_reply(io, 0, 0, "io@4");
                         continue;
@@ -2159,9 +2222,9 @@ pub extern "C" fn rust_dev_begin_io(ior: *mut IORequest) {
             return;
         }
         let cmd = io.command();
-        #[cfg(not(feature = "dropin"))]
+        #[cfg(any(not(feature = "dropin"), feature = "fault"))]
         let fault = cmd == VSCSI_CMD_TESTFAULT;
-        #[cfg(feature = "dropin")]
+        #[cfg(not(any(not(feature = "dropin"), feature = "fault")))]
         let fault = false;
         match cmd {
             // trackdisk.device notes the handler and completes: a DoIO of
