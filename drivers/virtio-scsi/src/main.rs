@@ -959,6 +959,9 @@ struct Active {
     /// Commands to send again (UNIT ATTENTION), before `next`.
     redo: Vec<usize>,
     ua_retries: u32,
+    /// The checking build has read this request's blocks a second time.
+    #[cfg(feature = "verify")]
+    verified: bool,
     /// HD_SCSICMD: the outcome and sense, kept for the reply.
     scsi_outcome: Option<(Outcome, [u8; vs::SENSE_SIZE])>,
 }
@@ -988,6 +991,8 @@ unsafe fn prepare(hw: &mut Controller, ctl: &Ctl, io: IoReq) -> Result<Active, (
     }
     let new = |kind: Kind, map: Option<DmaMapping<'static>>, plan: Vec<PlannedCmd>| Active {
         io, unit: u, kind, map, plan, next: 0, out: 0, error: 0, aborted: false, retries: 0, redo: Vec::new(), ua_retries: 0, scsi_outcome: None,
+        #[cfg(feature = "verify")]
+        verified: false,
     };
     if cmd == HD_SCSICMD {
         let sc = io.data();
@@ -1294,6 +1299,137 @@ unsafe fn recover(hw: &mut Controller, ctl: &Ctl, ci: usize, actives: &mut Vec<A
     *actives = keep;
 }
 
+// ---------------------------------------------------------------------------
+// The checking build (feature `verify`, never released): every finished
+// read is read a second time into the driver's own buffer and compared,
+// before the request is replied. The counts and the first differences go
+// to blocks 0 to 15 of unit 0, WHICH MUST BE A SPARE DISK: they can be
+// read on the host also when the machine has stopped answering.
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "verify")]
+mod verify {
+    use super::*;
+
+    const VSIZE: usize = 128 * 1024;
+    static mut VBUF: Option<(DmaBuffer, DmaMapping<'static>, u64)> = None;
+    pub static CHECKED: AtomicU32 = AtomicU32::new(0);
+    pub static SKIPPED: AtomicU32 = AtomicU32::new(0);
+    pub static BAD: AtomicU32 = AtomicU32::new(0);
+    pub static FAILED: AtomicU32 = AtomicU32::new(0);
+
+    unsafe fn vbuf() -> Option<(*mut u8, u64)> {
+        let v = &mut *core::ptr::addr_of_mut!(VBUF);
+        if v.is_none() {
+            let mut b = DmaBuffer::alloc_contiguous(VSIZE, 4096).ok()?;
+            let m = DmaMapping::new(b.as_mut_ptr(), VSIZE, DmaDirection::FromDevice).ok()?;
+            if m.entries().len() != 1 {
+                return None;
+            }
+            let phys = m.entries()[0].PhysicalAddress as usize as u64;
+            *v = Some((b, m, phys));
+        }
+        let (b, _, phys) = v.as_mut()?;
+        Some((b.as_mut_ptr(), *phys))
+    }
+
+    /// One command in the internal slot, polled. Other slots that come back
+    /// meanwhile go to `others`.
+    unsafe fn internal(hw: &mut Controller, target: u8, lun: u16, cdb: &[u8], dir: Dir, segs: &[(u64, u32)], others: &mut Vec<usize>) -> Option<Outcome> {
+        let s = INTERNAL_SLOT;
+        hw.issue(s, target, lun, cdb, dir, segs);
+        let deadline = arch::timebase() + timebase_hz() * 5;
+        loop {
+            let mut got = false;
+            for d in hw.drain() {
+                if d == s {
+                    got = true;
+                } else {
+                    others.push(d);
+                }
+            }
+            if got {
+                return Some(hw.outcome(s));
+            }
+            if arch::timebase() > deadline {
+                return None;
+            }
+        }
+    }
+
+    fn rw16(op: u8, lba: u64, blocks: u32) -> [u8; 16] {
+        let mut cdb = [0u8; 16];
+        cdb[0] = op;
+        cdb[2..10].copy_from_slice(&lba.to_be_bytes());
+        cdb[10..14].copy_from_slice(&blocks.to_be_bytes());
+        cdb
+    }
+
+    /// Write `text` as one block of unit 0.
+    unsafe fn record(hw: &mut Controller, block: u64, text: &str, others: &mut Vec<usize>) {
+        let Some(u) = units().iter().find(|u| u.index == 0) else { return };
+        if u.block_size != 512 || u.blocks < 16 {
+            return;
+        }
+        let Some((p, phys)) = vbuf() else { return };
+        core::ptr::write_bytes(p, 0, 512);
+        let n = text.len().min(511);
+        core::ptr::copy_nonoverlapping(text.as_ptr(), p, n);
+        let _ = internal(hw, u.target, u.lun, &rw16(0x8a, block, 1), Dir::Out, &[(phys, 512)], others);
+    }
+
+    pub unsafe fn summary(hw: &mut Controller, others: &mut Vec<usize>) {
+        let t = alloc::format!(
+            "VERIFY checked {} skipped {} bad {} reread-failed {}\n",
+            CHECKED.load(Ordering::Relaxed), SKIPPED.load(Ordering::Relaxed), BAD.load(Ordering::Relaxed), FAILED.load(Ordering::Relaxed)
+        );
+        record(hw, 0, &t, others);
+    }
+
+    /// Read a finished read's blocks again and compare.
+    pub unsafe fn check(hw: &mut Controller, a: &Active, others: &mut Vec<usize>) {
+        let Kind::Rw { write: false, lba } = a.kind else { return };
+        let Some((p, phys)) = vbuf() else { return };
+        let bs = a.unit.block_size as usize;
+        let len = a.io.length() as usize;
+        let data = a.io.data() as *const u8;
+        let mut off = 0;
+        while off < len {
+            let n = (len - off).min(VSIZE);
+            let first = lba + (off / bs) as u64;
+            let o = internal(hw, a.unit.target, a.unit.lun, &rw16(0x88, first, (n / bs) as u32), Dir::In, &[(phys, n as u32)], others);
+            match o {
+                Some(o) if o.good() && o.residual == 0 => {
+                    let got = core::slice::from_raw_parts(data.add(off), n);
+                    let again = core::slice::from_raw_parts(p as *const u8, n);
+                    if let Some(i) = (0..n).find(|&i| got[i] != again[i]) {
+                        let differ = (0..n).filter(|&i| got[i] != again[i]).count();
+                        let last = (0..n).rev().find(|&i| got[i] != again[i]).unwrap_or(i);
+                        let e = (i + 16).min(n);
+                        let bad = BAD.fetch_add(1, Ordering::Relaxed) + 1;
+                        let t = alloc::format!(
+                            "BAD {}: unit {} cmd 0x{:x} request lba {} len {} data {:p}; chunk at {} len {}: {} bytes differ, first at {} last at {}; caller got {:02x?} disk has {:02x?}\n",
+                            bad, a.unit.index, a.io.command(), lba, len, data, off, n, differ, i, last, &got[i..e], &again[i..e]
+                        );
+                        serial_println!("{} {}", NAME, t);
+                        if bad <= 15 {
+                            record(hw, bad as u64, &t, others);
+                        }
+                        summary(hw, others);
+                    }
+                }
+                _ => {
+                    FAILED.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            off += n;
+        }
+        if CHECKED.fetch_add(1, Ordering::Relaxed) % 256 == 255 {
+            summary(hw, others);
+        }
+    }
+}
+
 /// A controller task's entry (exec.doc CreateTask): AT_Param1, the
 /// controller's index, arrives as the first argument.
 extern "C" fn controller_task(ci: u32) {
@@ -1463,6 +1599,43 @@ extern "C" fn controller_task(ci: u32) {
                 for a in actives.iter_mut() {
                     if a.error == 0 {
                         a.error = TDERR_NOT_SPECIFIED;
+                    }
+                }
+            }
+
+            #[cfg(feature = "verify")]
+            if !hw.dead {
+                loop {
+                    let mut did = false;
+                    for ri in 0..actives.len() {
+                        let a = &actives[ri];
+                        let Kind::Rw { write: false, lba } = a.kind else { continue };
+                        if a.verified || !a.finished() || a.error != 0 || a.aborted {
+                            continue;
+                        }
+                        let bs = a.unit.block_size.max(1) as u64;
+                        let end = lba + a.io.length() as u64 / bs;
+                        let unit = a.unit.index;
+                        let overlapped = actives.iter().any(|b| match b.kind {
+                            Kind::Rw { write: true, lba: wl } => b.unit.index == unit && wl < end && lba < wl + b.io.length() as u64 / bs,
+                            _ => false,
+                        });
+                        actives[ri].verified = true;
+                        did = true;
+                        if overlapped {
+                            verify::SKIPPED.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        let mut others = Vec::new();
+                        verify::check(hw, &actives[ri], &mut others);
+                        for s in others {
+                            if s < PIPE_SLOTS {
+                                complete(hw, &mut actives, s);
+                            }
+                        }
+                    }
+                    if !did {
+                        break;
                     }
                 }
             }

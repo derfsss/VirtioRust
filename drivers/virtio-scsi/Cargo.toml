@@ -27,6 +27,9 @@ dropin = []
 trace = []
 # Test only: keep controller tasks after the last close, as the drop-in does.
 keep-tasks = []
+# Test only, never released: read every finished read a second time and
+# compare; the counts go to blocks 0-15 of unit 0 (a spare disk!).
+verify = []
 # Test only: skip the modern interface and use the legacy one.
 force-legacy = []
 
