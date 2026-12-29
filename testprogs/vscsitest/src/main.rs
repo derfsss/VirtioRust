@@ -68,6 +68,14 @@
 //!
 //! tasks doing checked random I/O on regions of the given units, with
 //! resets on the development build (src/torture.rs).
+//!
+//!     vscsitest FAULTS <device> <unit>
+//!
+//! the failures VSCSI_CMD_TESTFAULT can provoke (a reset, a pass-through
+//! command lost in one, the start failures of the controller task, a
+//! task with no interrupt server), each followed by a read. Reads only.
+//! For the development build, or a drop-in built with the driver's
+//! feature `fault`.
 
 #![no_std]
 #![no_main]

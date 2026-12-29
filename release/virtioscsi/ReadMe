@@ -14,8 +14,8 @@ AmigaOne, SFS ran 2.3 to 23 times as fast as with the C driver (most on
 random 4 KB reads and writes).
 
 virtio exists only in QEMU: this driver is not for real hardware.
-Tested on QEMU's AmigaOne, Pegasos II and Sam460ex machines; on the
-AmigaOne and the Sam460ex as the driver of the system disk.
+Tested on QEMU's AmigaOne and Sam460ex machines as the driver of the
+system disk. The build before this one also ran on the Pegasos II.
 
 
 1. Back up first
