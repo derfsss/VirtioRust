@@ -934,14 +934,15 @@ unsafe fn stop_unit(u: &'static Unit) -> Result<(), String> {
 
     // 2. Gone from the task lists: exec has run its exit code, so nothing
     // of this segment runs on the task any more.
-    let mut waited = 0;
+    // By the clock: a short delay takes longer than asked (about 16 ms
+    // for 5 ms on QEMU), and a count of delays is no bound.
+    let (t0, bound) = (arch::timebase(), timebase_hz() * STOP_BOUND_MS as u64 / 1000);
     while !sys::exec_find_task(TASK_NAMES[n].as_ptr() as _).is_null() {
-        if waited >= STOP_BOUND_MS {
+        if arch::timebase().wrapping_sub(t0) >= bound {
             u.stuck.store(1, Ordering::Release);
             return Err(alloc::format!("the unit task answered but was still there after {} ms", STOP_BOUND_MS));
         }
         let _ = timer.delay(TimerVal::from_millis(GONE_POLL_MS));
-        waited += GONE_POLL_MS;
     }
 
     // 3. The card was reset by the task; its memory is now ours to free.
@@ -959,7 +960,7 @@ unsafe fn stop_unit(u: &'static Unit) -> Result<(), String> {
     if RUNNING_UNITS.fetch_sub(1, Ordering::AcqRel) == 1 {
         drop((*RESET_CB.0.get()).take()); // RemResetCallback
     }
-    serial_println!("{} unit {}: stopped: task gone after {} ms of polling, card reset, memory freed", NAME, n, waited);
+    serial_println!("{} unit {}: stopped: task gone after {} ms, card reset, memory freed", NAME, n, arch::timebase().wrapping_sub(t0) * 1000 / timebase_hz());
     Ok(())
 }
 
@@ -1444,6 +1445,13 @@ pub extern "C" fn rust_dev_open(ior: *mut IORequest, unit_number: u32, _flags: u
     if ior.is_null() || unit_number >= NUNITS.load(Ordering::Acquire) {
         return IOERR_OPENFAIL;
     }
+    // Every command reads and writes the IOStdReq fields. 0 is let
+    // through: hand-built requests often leave mn_Length unset.
+    // SAFETY: every IORequest starts with a Message (mn_Length at 18).
+    let len = unsafe { core::ptr::read_unaligned((ior as *const u8).add(18) as *const u16) };
+    if len != 0 && (len as u32) < IOSTDREQ_SIZE as u32 {
+        return IOERR_BADLENGTH;
+    }
     let u = unit(unit_number as usize);
     // The disk build starts a unit at its first open, and waits until its
     // task is ready, so a request straight after OpenDevice is served.
@@ -1487,17 +1495,33 @@ fn unit_of(ior: IoReq) -> Option<&'static Unit> {
     units().find(|u| core::ptr::eq(*u, p))
 }
 
+/// The time base's frequency (exec GetCPUInfo).
+#[cfg(feature = "disk")]
+fn timebase_hz() -> u64 {
+    let mut hz: u64 = 0;
+    // SAFETY: GCIT_TimeBaseSpeed writes one uint64.
+    unsafe {
+        let tags = [
+            TagItem { ti_Tag: sys::GCIT_TIMEBASE_SPEED, ti_Data: &mut hz as *mut u64 as usize as u32 },
+            TagItem { ti_Tag: sys::TAG_DONE, ti_Data: 0 },
+        ];
+        sys::exec_get_cpuinfo(tags.as_ptr());
+    }
+    hz.max(1)
+}
+
 /// Wait (bounded) until unit `u`'s task has published its work signal.
 #[cfg(feature = "disk")]
 unsafe fn wait_ready(u: &Unit) -> bool {
     let Ok(mut timer) = AmigaTimer::open(TimerUnit::MicroHz) else { return false };
-    let mut waited = 0;
+    // By the clock: a short delay takes longer than asked (about 16 ms
+    // for 5 ms on QEMU), and a count of delays is no bound.
+    let (t0, bound) = (arch::timebase(), timebase_hz() * STOP_BOUND_MS as u64 / 1000);
     while !u.worker.is_ready() {
-        if waited >= STOP_BOUND_MS || u.running.load(Ordering::Acquire) == 0 {
+        if arch::timebase().wrapping_sub(t0) >= bound || u.running.load(Ordering::Acquire) == 0 {
             return false;
         }
         let _ = timer.delay(TimerVal::from_millis(GONE_POLL_MS));
-        waited += GONE_POLL_MS;
     }
     true
 }
