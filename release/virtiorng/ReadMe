@@ -12,8 +12,8 @@ Tested with QEMU 11.0.50 on the AmigaOne (-M amigaone), Pegasos II
 
 This archive holds two builds of the same driver. Use one of them.
 
-  Kickstart/virtiorng.device   1.1, a Kickstart module, started at boot
-  DEVS/virtiorng.device        1.2, loaded from DEVS: when first opened,
+  Kickstart/virtiorng.device   1.2, a Kickstart module, started at boot
+  DEVS/virtiorng.device        1.3, loaded from DEVS: when first opened,
                                unloaded when no longer used
   rngread                      a Shell tool that checks the device
 
