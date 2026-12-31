@@ -320,7 +320,7 @@ What it does:
   times in a row. `VNET_CMD_TESTFAULT` (0x8001, nonstandard) resets the
   device behind the driver's back to test this.
 
-`testprogs/s2test` checks a SANA-II driver from a Shell (32 checks):
+`testprogs/s2test` checks a SANA-II driver from a Shell (33 checks):
 `s2test <unit> <device> [myip gwip] [mtu=N] [mbit=N]`. The `events` mode
 waits up to 60 s for DISCONNECT then CONNECT (`events announce`: also
 CONFIGCHANGED), driven from the host with QMP `set_link` and

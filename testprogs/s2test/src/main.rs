@@ -632,6 +632,39 @@ fn run(ctx: &mut Ctx, my_ip: [u8; 4], gw_ip: [u8; 4], want_mtu: u32, want_bps: u
         alloc::format!("add/add/del/del {:?}, unicast {}/{}, range add {} del {}", errs, eb, wb2, er, er2),
     );
 
+    // A reference belongs to its opener: another opener cannot delete it,
+    // and it ends when its opener closes without deleting it. Opener C
+    // fills the table and closes; A must then find room.
+    match ctx.open(&tags_a, 0) {
+        Ok(mut c) => {
+            let mut added = 0u32;
+            for i in 0..600u32 {
+                c.set(S2_ADDMULTICASTADDRESS, 0);
+                c.r.set_src_mac(&[0x01, 0x00, 0x5e, 0x42, (i >> 8) as u8, i as u8]);
+                if ctx.do_io(&c).0 != 0 {
+                    break;
+                }
+                added += 1;
+            }
+            a.set(S2_DELMULTICASTADDRESS, 0);
+            a.r.set_src_mac(&[0x01, 0x00, 0x5e, 0x42, 0, 0]);
+            let (ed, wd) = ctx.do_io(&a);
+            ctx.close(c);
+            a.set(S2_ADDMULTICASTADDRESS, 0);
+            a.r.set_src_mac(&[0x01, 0x00, 0x5e, 0x43, 0, 1]);
+            let ea = ctx.do_io(&a).0;
+            a.set(S2_DELMULTICASTADDRESS, 0);
+            a.r.set_src_mac(&[0x01, 0x00, 0x5e, 0x43, 0, 1]);
+            let ed2 = ctx.do_io(&a).0;
+            ctx.check(
+                "multicast-owner",
+                added >= 64 && ed != 0 && ea == 0 && ed2 == 0,
+                alloc::format!("C added {}, A's delete of C's group {}/{}, after C's close: A add {} del {}", added, ed, wd, ea, ed2),
+            );
+        }
+        Err(e) => ctx.check("multicast-owner", false, alloc::format!("third open failed: {}", e)),
+    }
+
     // ---- Throughput sample ----
     let mut st: Sana2ThroughputStats = unsafe { core::mem::zeroed() };
     st.s2ts_Length = core::mem::size_of::<Sana2ThroughputStats>() as u32;
